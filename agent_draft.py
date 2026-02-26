@@ -8,11 +8,24 @@ from langchain_openai import ChatOpenAI
 # 1. 详细的 GitHub 服务模拟
 # ==========================================
 class GitHubService:
-    def get_pr_files(self, repo: str, pr_num: int) -> List[str]:
-        # 伪代码: 请求 Github API 获取文件列表
-        # files = github_api.get_pr_files(repo, pr_num)
-        print(f"Fetching files for {repo} PR #{pr_num}...")
-        return ["src/main.py", "config/app-config.yaml", "env/uat.properties", "README.md"]
+    def collect_file_list(self, pr_context: dict) -> dict:
+        """
+        输入: {"repo": "xx", "pr_number": 123, ...}
+        调用 Github API 获取该 PR 修改的所有文件列表
+        """
+        repo = pr_context.get("repo")
+        # 注意：用户原文使用的是 pr_number，我之前的变量名是 pr_num，这里统一按用户习惯
+        pr_number = pr_context.get("pr_number")
+        
+        # 伪代码: 请求 Github API
+        # files = github_api.get_pr_files(repo, pr_number)
+        print(f"Fetching files for {repo} PR #{pr_number}...")
+        
+        # 假设返回的是文件路径列表
+        all_files = ["src/main.py", "config/app-config.yaml", "env/uat.properties", "README.md"]
+        
+        # 返回包括列表和上下文，方便后续流程使用 pr_context 中的 repo 等信息
+        return {"all_files": all_files, "pr_context": pr_context}
 
     def get_contents_for_comparison(self, repo: str, config_candidates: List[str]) -> List[Dict[str, Any]]:
         configs_to_compare = []
@@ -24,13 +37,13 @@ class GitHubService:
             print(f"Fetching UAT/PROD contents for: {file_path}")
             configs_to_compare.append({
                 "file_path": file_path,
-                "uat_content": "flags:\n  maxNumWorkers: 20\n  region: europe-west2", # 模拟数据
-                "prod_content": "flags:\n  maxNumWorkers: 10\n  region: europe-west1", # 模拟数据
+                "uat_content": "flags:\n  maxNumWorkers: 20\n  region: europe-west2", 
+                "prod_content": "flags:\n  maxNumWorkers: 10\n  region: europe-west1", 
             })
         return configs_to_compare
 
-    def upsert_comment(self, repo: str, pr_num: int, markdown: str):
-        print(f"--- Posting to {repo} PR #{pr_num} ---\n{markdown}")
+    def upsert_comment(self, repo: str, pr_number: int, markdown: str):
+        print(f"--- Posting to {repo} PR #{pr_number} ---\n{markdown}")
 
 # ==========================================
 # 2. 改进后的探测链 (Detector)
@@ -106,32 +119,38 @@ def render_3_tables(data: Dict[str, Any]) -> str:
 # ==========================================
 github = GitHubService()
 
-# 辅助步骤：包装获取内容的逻辑
-# 这里的 x 将包含 repo 和 config_candidates
-def fetch_step(x):
-    return github.get_contents_for_comparison(x["repo"], x["config_candidates"])
-
+# 核心 LCEL 链
 full_chain = (
-    # 步骤 1: 整理输入环境上下文
-    {
-        "repo": lambda x: x["repo"],
-        "pr_num": lambda x: x["pr_num"],
-        "files": lambda x: github.get_pr_files(x["repo"], x["pr_num"])
-    }
-    # 步骤 2: LLM 探测配置文件
-    | RunnablePassthrough.assign(config_candidates=detector_chain)
-    # 步骤 3: 代码逻辑抓取文件内容
-    | RunnablePassthrough.assign(configs_to_compare=fetch_step)
-    # 步骤 4: 并发对比各个文件
-    | RunnablePassthrough.assign(comparison_results=lambda x: comparer_chain.batch(x["configs_to_compare"]))
-    # 步骤 5: 渲染与评论 (这里简化处理，假设对第一个文件的比对结果进行渲染展示)
-    | RunnablePassthrough.assign(markdown=lambda x: render_3_tables(x["comparison_results"][0]))
-    | (lambda x: github.upsert_comment(x["repo"], x["pr_num"], x["markdown"]))
+    # 步骤 1: 收集文件列表，输出包含 {'all_files': [...], 'pr_context': {...}}
+    github.collect_file_list
+    # 步骤 2: LLM 探测。注意：这里需要手动映射 all_files 到 detector_prompt 期望的 files 键
+    | RunnablePassthrough.assign(
+        config_candidates=lambda x: detector_chain.invoke({"files": x["all_files"]})
+    )
+    # 步骤 3: 抓取文件内容
+    | RunnablePassthrough.assign(
+        configs_to_compare=lambda x: github.get_contents_for_comparison(
+            x["pr_context"]["repo"], 
+            x["config_candidates"]
+        )
+    )
+    # 步骤 4: 并发对比
+    | RunnablePassthrough.assign(
+        comparison_results=lambda x: comparer_chain.batch(x["configs_to_compare"])
+    )
+    # 步骤 5: 渲染与评论
+    | RunnablePassthrough.assign(
+        markdown=lambda x: render_3_tables(x["comparison_results"][0])
+    )
+    | (lambda x: github.upsert_comment(
+        x["pr_context"]["repo"], 
+        x["pr_context"]["pr_number"], 
+        x["markdown"]
+    ))
 )
 
 # 使用示例
 if __name__ == "__main__":
-    # 模拟 PR 被触发
-    # pr_context = {"repo": "org/my-app", "pr_num": 42}
-    # full_chain.invoke(pr_context)
+    pr_input = {"repo": "org/my-app", "pr_number": 42}
+    # full_chain.invoke(pr_input)
     pass
